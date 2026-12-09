@@ -9,7 +9,7 @@ from TourFunctions import *
 from JsonProcessing import *
 from SheetTransmission import *
 from ScreenshotBuilder import *
-from bs4 import BeautifulSoup
+from Challonge import load_challonge_matches
 from datetime import datetime, timezone
 import pandas as pd
 import tkinter as tk
@@ -351,7 +351,7 @@ def run_ngm_sheet_stats(
             return
 
     # Obtain the tour players
-    html = None
+    challonge_data = None
     with open(TEAMS, "r", encoding="utf-8") as file:
         for line in file.readlines():
             if line.lower().startswith(("average", "avg")):
@@ -369,7 +369,7 @@ def run_ngm_sheet_stats(
 
                 challonge_link = line.strip()
                 try:
-                    html = download_challonge_page(challonge_link)
+                    challonge_data = load_challonge_matches(challonge_link)
                 except Exception as exc:
                     common_error(
                         "Could not open the Challonge link.",
@@ -427,35 +427,26 @@ def run_ngm_sheet_stats(
     # W-L-T is normally Challonge-derived. The Host Script can supply local scores.
     data = {"matches_by_round": {}}
     if not is_local:
-        if not html:
+        if challonge_data is None:
             common_error(
                 "Missing Challonge link.",
                 ["The script could not find or download a Challonge page from codes.txt."],
                 ["Paste the Challonge link at the bottom of codes.txt, then rerun stats."],
             )
-        try:
-            data = extract_challonge_store_data(html)
-        except Exception as exc:
-            common_error(
-                "Could not read Challonge tournament data.",
-                [str(exc)],
-                [
-                    "Check that the Challonge link points to the tournament page, not a dashboard/editor page.",
-                    "If Challonge is temporarily blocking/loading slowly, try again in a bit.",
-                ],
-            )
+        data = challonge_data
         validate_challonge_finalized(data)
         validate_challonge_players_against_codes(data, teamDB, playerDB, alias_to_id, id_to_aliases, masquerade_mapping)
 
     for round_key, matches in data["matches_by_round"].items():
         for match in matches:
+            if not match.get("player1") or not match.get("player2"):
+                continue
             match_playersTeam1 = match["player1"]["display_name"]
             match_playersTeam2 = match["player2"]["display_name"]
             playersTeam1 = parse_challonge_display_players(match_playersTeam1)
             playersTeam2 = parse_challonge_display_players(match_playersTeam2)
 
-            scoreT1 = match["scores"][0]
-            scoreT2 = match["scores"][1]
+            scoreT1, scoreT2 = map(int, match["scores"])
             matchResult = "WIN" if scoreT1 > scoreT2 else "LOSE" if scoreT1 < scoreT2 else "TIE"
             inverse_result = {"WIN": "LOSE", "LOSE": "WIN", "TIE": "TIE"}
 

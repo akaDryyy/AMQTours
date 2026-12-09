@@ -2185,21 +2185,10 @@ class AMQTourUI(tk.Tk):
         self.set_status("Running eloscrape...")
         threading.Thread(target=self.manual_eloscrape_in_background, args=(tour, link), daemon=True).start()
 
-    def save_tourlist_link(self, tour, link):
-        normalized_link = link.rstrip("/")
-        tourlist_path = Path(tour["state_path"]) / "tourlist.txt"
-        current_links = []
-        if tourlist_path.exists():
-            current_links = [line.strip().rstrip("/") for line in tourlist_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-        updated_links = [normalized_link] + [current_link for current_link in current_links if current_link.lower() != normalized_link.lower()]
-        tourlist_path.write_text("\n".join(updated_links) + "\n", encoding="utf-8")
-
     def manual_eloscrape_in_background(self, tour, link):
         try:
             self.wait_for_tour_loaded(tour["id"])
             self.sync_tour_from_sheet(tour)
-            self.save_tourlist_link(tour, link)
-            self.clear_eloscrape_local_state(tour)
 
             def progress_callback(percent, message):
                 status = f"Eloscrape: {tour['label']} - {message}" if message else f"Eloscrape: {tour['label']}"
@@ -2332,7 +2321,6 @@ class AMQTourUI(tk.Tk):
                         if progress_callback:
                             progress_callback(100, "Dry elo updated")
                     else:
-                        self.clear_eloscrape_local_state(tour)
                         self.run_tour_eloscrape(
                             tour,
                             progress_callback,
@@ -2354,15 +2342,6 @@ class AMQTourUI(tk.Tk):
             self.startup_eloscrape_running = False
             self.startup_eloscrape_done.set()
             self.after(0, self.finish_recalculate_all)
-
-    def clear_eloscrape_local_state(self, tour):
-        state_path = Path(tour["state_path"])
-        for filename in ("eloscrape_state.json", "eloscrape_cache.json"):
-            path = state_path / filename
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
 
     def finish_recalculate_all(self):
         self.recalculate_button.configure(state="normal")
@@ -2506,8 +2485,6 @@ class AMQTourUI(tk.Tk):
                 if progress_callback:
                     progress_callback(100, "Local cache up to date")
                 return "cached"
-            if tour.get("eloscrape") or tour.get("inhouse"):
-                self.clear_eloscrape_local_state(tour)
 
         if tour.get("eloscrape"):
             scrape_cfg = tour["eloscrape"]
@@ -2527,8 +2504,9 @@ class AMQTourUI(tk.Tk):
                 force_refresh_tour_ids=force_refresh_tour_ids,
                 force_refresh_tour_urls=force_refresh_tour_urls,
                 ignore_sheet_cache=ignore_sheet_cache,
+                rebuild_ratings=use_local_cache,
             ))
-            self.write_eloscrape_cache_manifest(tour, cache_signature)
+            self.write_eloscrape_cache_manifest(tour, self.eloscrape_cache_signature(tour))
             return "updated"
 
         if tour.get("inhouse"):
@@ -2547,6 +2525,7 @@ class AMQTourUI(tk.Tk):
                 backlog_cell=inhouse_cfg.get("backlog_cell"),
                 progress_callback=progress_callback,
                 ignore_sheet_cache=ignore_sheet_cache,
+                rebuild_ratings=use_local_cache,
             ))
             self.write_eloscrape_cache_manifest(tour, cache_signature)
             return "updated"

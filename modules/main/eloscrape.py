@@ -3,7 +3,6 @@ import json
 import asyncio
 import trueskill
 import dateutil.parser as dp
-from bs4 import BeautifulSoup
 from curl_cffi.requests import AsyncSession
 import os
 from urllib.parse import urlsplit, urlunsplit
@@ -12,6 +11,7 @@ from modules.support.getAliases import *
 from modules.support.getTourlist import getTourlist
 from modules.support.readCredentials import readCredentials
 from modules.support.inhouseData import load_inhouse_tours
+from stats.assets.Challonge import ChallongeFetchError, load_challonge_matches_async
 from modules.support.readElos import (
     normalize_player_id,
     normalize_player_name,
@@ -92,6 +92,7 @@ class EloScrape:
             force_refresh_tour_ids=None,
             force_refresh_tour_urls=None,
             ignore_sheet_cache=False,
+            rebuild_ratings=False,
         ):  
         trueskill.setup(
             mu=self.mu,
@@ -150,9 +151,6 @@ class EloScrape:
                 tz_offset = int(float(tz_descr[0]) * 3600)
                 for tz_code in tz_descr[1:]:
                     tzd[tz_code] = tz_offset
-
-        def start_time(tag):
-            return tag.name == 'div' and tag.has_attr('class') and 'start-time' in tag['class']
 
         def display_name_for_key(player_key, fallback=None):
             player_key = str(player_key)
@@ -225,35 +223,6 @@ class EloScrape:
                 new_team[player] = rating
             return new_team
 
-        class ChallongeFetchError(RuntimeError):
-            pass
-
-        async def parse_challonge_html(text, url):
-            store_marker = "['TournamentStore'] = "
-            theme_marker = "; window._initialStoreState['ThemeStore'] = "
-            if store_marker not in text or theme_marker not in text:
-                preview = BeautifulSoup(text[:500], 'lxml').get_text(" ", strip=True)
-                preview = preview[:180] if preview else "empty page"
-                raise ChallongeFetchError(
-                    f"Could not read Challonge match data for {url}. "
-                    f"Challonge returned a page without tournament data: {preview}"
-                )
-
-            match_info_str = text.split(store_marker, 1)[1].split(theme_marker, 1)[0]
-            try:
-                match_info = json.loads(match_info_str)
-            except json.JSONDecodeError as exc:
-                raise ChallongeFetchError(f"Could not parse Challonge match data for {url}: {exc}") from exc
-            
-            search = BeautifulSoup(text, 'lxml')
-            time_tag = search.find(start_time)
-            if time_tag is None or time_tag.string is None:
-                raise ChallongeFetchError(f"Could not find start time on Challonge page for {url}.")
-            time_str = time_tag.string.strip()
-            match_info['time'] = dp.parse(time_str, tzinfos=tzd)
-            
-            return match_info
-
         def mode_key():
             return self.cache_mode or os.path.basename(os.path.normpath(self.directory))
 
@@ -319,8 +288,8 @@ class EloScrape:
                 "winner_id": cache_id(match.get("winner_id")),
                 "loser_id": cache_id(match.get("loser_id")),
                 "scores": {
-                    player1_id: cache_score(scores, player1_id),
-                    player2_id: cache_score(scores, player2_id),
+                    player1_id: cache_value(scores[0]),
+                    player2_id: cache_value(scores[1]),
                 },
             }
 
@@ -347,6 +316,8 @@ class EloScrape:
             return False
 
         def load_eloscrape_state(challonges):
+            if rebuild_ratings or ignore_sheet_cache or force_refresh_tour_ids or force_refresh_tour_urls:
+                return {}, [], challonges
             if not os.path.exists(self.ELOSCRAPE_STATE):
                 return {}, [], challonges
 
@@ -621,42 +592,39 @@ class EloScrape:
                             wks.append_row(row)
             return len(rows)
 
-        def delete_sheet_cache_rows(wks, rows, headers, current_modes, tour_ids=None, tour_urls=None):
-            if isinstance(current_modes, str):
-                current_modes = {current_modes}
-            else:
-                current_modes = set(current_modes)
-            tour_ids = {str(tour_id).strip().lower() for tour_id in (tour_ids or []) if str(tour_id).strip()}
-            tour_urls = {normalize_challonge_link(url) for url in (tour_urls or []) if str(url).strip()}
-            if not tour_ids and not tour_urls:
-                return rows, 0
+        def save_refreshed_matches(tours):
+            replacement_urls = {tour["tour_url"] for tour in tours if should_refresh(tour["tour_url"])}
+            replacement_ids = {tour_id_from_url(url).lower() for url in replacement_urls}
+            stale = [
+                index for index, row in enumerate(cache_values, start=1)
+                if read_cell(row, cache_headers, "cache_version") == self.SHEET_CACHE_VERSION
+                and read_cell(row, cache_headers, "mode") in {current_mode, substitute_cache_mode}
+                and (read_cell(row, cache_headers, "tour_id").strip().lower() in replacement_ids
+                     or normalize_challonge_link(read_cell(row, cache_headers, "tour_url")) in replacement_urls)
+            ]
+            substitutes = [tour for tour in tours if tour_has_substitutes(tour)]
+            if not stale:
+                append_sheet_cache(cache_wks, tours, current_mode)
+                append_sheet_cache(cache_wks, substitutes, substitute_cache_mode)
+                return
 
-            kept_rows = []
-            rows_to_delete = []
-            for sheet_row_index, row in enumerate(rows, start=2):
-                if read_cell(row, headers, "cache_version") != self.SHEET_CACHE_VERSION:
-                    kept_rows.append(row)
-                    continue
-                if read_cell(row, headers, "mode") not in current_modes:
-                    kept_rows.append(row)
-                    continue
-
-                row_tour_id = read_cell(row, headers, "tour_id").strip().lower()
-                row_tour_url = normalize_challonge_link(read_cell(row, headers, "tour_url"))
-                if row_tour_id in tour_ids or row_tour_url in tour_urls:
-                    rows_to_delete.append(sheet_row_index)
+            # Replace both cache modes together, or leave the previous rows intact.
+            requests = []
+            for index in reversed(stale):
+                if requests and requests[-1]["deleteDimension"]["range"]["startIndex"] == index + 1:
+                    requests[-1]["deleteDimension"]["range"]["startIndex"] = index
                 else:
-                    kept_rows.append(row)
-
-            for row_index in reversed(rows_to_delete):
-                try:
-                    wks.delete_rows(row_index)
-                except Exception:
-                    try:
-                        wks.delete_row(row_index)
-                    except Exception:
-                        pass
-            return kept_rows, len(rows_to_delete)
+                    requests.append({"deleteDimension": {"range": {
+                        "sheetId": cache_wks.id, "dimension": "ROWS",
+                        "startIndex": index, "endIndex": index + 1,
+                    }}})
+            rows = [row for tour in tours for row in cache_rows_for_tour(tour, current_mode)]
+            rows.extend(row for tour in substitutes for row in cache_rows_for_tour(tour, substitute_cache_mode))
+            requests.append({"appendCells": {
+                "sheetId": cache_wks.id, "fields": "userEnteredValue",
+                "rows": [{"values": [{"userEnteredValue": {"stringValue": str(value)}} for value in row]} for row in rows],
+            }})
+            cache_wks.spreadsheet.batch_update({"requests": requests})
 
         def cached_tour_is_complete(tour):
             expected_match_count = tour.get("_expected_match_count")
@@ -667,12 +635,26 @@ class EloScrape:
         async def get_challonge_info(session, url):
             url = normalize_challonge_link(url)
             tour_id = tour_id_from_url(url)
-            resp = await session.get(url)
-            status_code = getattr(resp, "status_code", None)
-            if status_code and status_code >= 400:
-                raise ChallongeFetchError(f"Could not fetch {url}: HTTP {status_code}.")
-            match_info = await parse_challonge_html(resp.text, url)
-            
+            match_info = await load_challonge_matches_async(session, url, tzinfos=tzd)
+            if "time" not in match_info:
+                raise ChallongeFetchError(f"Could not find the tournament start time for {url}.")
+            matches = [match for group in match_info["matches_by_round"].values() for match in group]
+            if not matches:
+                raise ChallongeFetchError(f"No matches were returned for {url}.")
+            for match in matches:
+                participants = {cache_id((match.get(side) or {}).get("id")) for side in ("player1", "player2")}
+                state = match.get("state")
+                winner = cache_id(match.get("winner_id"))
+                loser = cache_id(match.get("loser_id"))
+                try:
+                    first, second = map(int, match["scores"])
+                except (TypeError, ValueError):
+                    first = second = None
+                if (None in participants or len(participants) != 2
+                        or (state and state not in {"complete", "completed"})
+                        or (winner is not None and {winner, loser} != participants)
+                        or (winner is None and (first is None or first != second))):
+                    raise ChallongeFetchError(f"Challonge has an incomplete match in round {match['round']} for {url}.")
             return normalize_tour(match_info, tour_id, url)
 
 
@@ -745,17 +727,11 @@ class EloScrape:
             for url in (force_refresh_tour_urls or [])
             if str(url).strip()
         }
-        if force_refresh_tour_ids or force_refresh_tour_urls:
-            cache_values, deleted_rows = delete_sheet_cache_rows(
-                cache_wks,
-                cache_values,
-                cache_headers,
-                {current_mode, substitute_cache_mode},
-                force_refresh_tour_ids,
-                force_refresh_tour_urls,
-            )
-            if deleted_rows:
-                report_progress(6, f"Cleared {deleted_rows} stale cache row(s)")
+        def should_refresh(url):
+            return url in force_refresh_tour_urls or tour_id_from_url(url).lower() in force_refresh_tour_ids
+
+        missing_tours = []
+        added_urls = []
         if ignore_sheet_cache:
             cached_tours_by_id, cached_tours_by_url = {}, {}
             substitute_tours_by_id, substitute_tours_by_url = {}, {}
@@ -766,11 +742,11 @@ class EloScrape:
         report_progress(8, "Loaded sheet cache")
 
         if not self.inhouse_type:
-            tourlist = [normalize_challonge_link(url) for url in getTourlist(self.TOURLIST_PATH)]
+            local_links = getTourlist(self.TOURLIST_PATH)
+            tourlist = [normalize_challonge_link(url) for url in local_links if url]
+            added_urls = sorted(force_refresh_tour_urls - set(tourlist))
+            tourlist = added_urls + tourlist
             url_by_tour_id = {tour_id_from_url(url): url for url in tourlist}
-            backfilled_links = backfill_cache_links(cache_wks, cache_values, cache_headers, current_mode, url_by_tour_id)
-            if backfilled_links:
-                report_progress(10, f"Backfilled {backfilled_links} cache links")
             for tour_id, url in url_by_tour_id.items():
                 if tour_id in cached_tours_by_id:
                     cached_tours_by_id[tour_id]["tour_url"] = url
@@ -795,6 +771,7 @@ class EloScrape:
             report_progress(35, "Prepared cached matches")
         else:
             missing_urls = []
+            previous_matches = {}
             ordered_cache = {}
             for url in tourlist:
                 tour = substitute_tours_by_url.get(url)
@@ -808,31 +785,34 @@ class EloScrape:
                     tour = cached_tours_by_id.get(tour_id_from_url(url))
                     if tour is not None and not tour.get("tour_url"):
                         tour["tour_url"] = url
-                if tour is None or not cached_tour_is_complete(tour):
+                if tour is not None and should_refresh(url) and cached_tour_is_complete(tour):
+                    previous_matches[url] = tour_match_count(tour)
+                if should_refresh(url) or tour is None or not cached_tour_is_complete(tour):
                     missing_urls.append(url)
                 else:
                     ordered_cache[url] = tour
             async with AsyncSession(impersonate='chrome123', max_clients=2) as session:
                 try:
-                    missing_tours = []
                     missing_total = len(missing_urls)
                     if missing_total == 0:
                         report_progress(35, "All Challonges already cached")
                     else:
                         report_progress(10, f"{missing_total} missing Challonge cache(s)")
                     fetch_tasks = [asyncio.create_task(get_challonge_info(session, url)) for url in missing_urls]
-                    for missing_index, task in enumerate(asyncio.as_completed(fetch_tasks), start=1):
-                        missing_tours.append(await task)
-                        fetch_progress = 10 + (25 * missing_index / missing_total)
-                        report_progress(fetch_progress, "Caching missing Challonges")
-                    report_progress(38, "Saving missing cache rows")
-                    written_rows = append_sheet_cache(cache_wks, missing_tours, current_mode)
-                    if written_rows:
-                        report_progress(40, f"Wrote {written_rows} cache rows")
-                    substitute_tours = [tour for tour in missing_tours if tour_has_substitutes(tour)]
-                    substitute_rows = append_sheet_cache(cache_wks, substitute_tours, substitute_cache_mode)
-                    if substitute_rows:
-                        report_progress(41, f"Wrote {substitute_rows} substitute cache rows")
+                    try:
+                        for missing_index, task in enumerate(asyncio.as_completed(fetch_tasks), start=1):
+                            result = await task
+                            url = result["tour_url"]
+                            if tour_match_count(result) < previous_matches.get(url, 0):
+                                raise ChallongeFetchError(f"Refresh returned fewer matches than the existing cache for {url}.")
+                            missing_tours.append(result)
+                            report_progress(10 + (25 * missing_index / missing_total), "Reading Challonge matches")
+                    finally:
+                        for task in fetch_tasks:
+                            if not task.done():
+                                task.cancel()
+                        if fetch_tasks:
+                            await asyncio.gather(*fetch_tasks, return_exceptions=True)
                     for tour in missing_tours:
                         cached_tours_by_id[tour["tour_id"]] = tour
                         cached_tours_by_url[tour["tour_url"]] = tour
@@ -864,6 +844,7 @@ class EloScrape:
             report_progress(100, "No new in-house results")
             return
         if not self.inhouse_type and total_challonges == 0:
+            backfill_cache_links(cache_wks, cache_values, cache_headers, current_mode, url_by_tour_id)
             save_eloscrape_state(challonges, elos, elo_history_list)
             save_latest_elo_history(elo_history_list)
             report_progress(100, "No new Challonges")
@@ -975,6 +956,15 @@ class EloScrape:
                 report_progress(42 + (50 * tour_index / total_challonges), "Calculating ratings")
         
         print(last_rounds_played)
+        if not self.inhouse_type:
+            if not (force_refresh_tour_ids or force_refresh_tour_urls):
+                backfill_cache_links(cache_wks, cache_values, cache_headers, current_mode, url_by_tour_id)
+            if missing_tours:
+                report_progress(93, "Saving validated Challonge matches")
+                save_refreshed_matches(missing_tours)
+            if added_urls:
+                with open(self.TOURLIST_PATH, "w", encoding="utf-8") as f:
+                    f.write("\n".join(added_urls + [url for url in local_links if url]) + "\n")
         report_progress(94, "Saving local elo files")
         
         elos_print = {
