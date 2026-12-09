@@ -15,6 +15,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from urllib.parse import urlsplit, urlunsplit
 
 from tour_config import TOURS
+from stats.assets.Challonge import load_challonge_matches
 
 
 MODE_SELECTIONS = {
@@ -222,29 +223,7 @@ class HostStatsService:
         link = self._normalize_challonge_link(challonge_link)
         if not link:
             return []
-        try:
-            from curl_cffi.requests import Session
-
-            with Session(impersonate="chrome123") as session:
-                response = session.get(link, timeout=20)
-        except Exception as exc:
-            raise ValueError(f"Could not fetch Challonge scores: {exc}") from exc
-        if getattr(response, "status_code", 200) >= 400:
-            raise ValueError(f"Could not fetch Challonge scores: HTTP {response.status_code}.")
-
-        store_marker = "['TournamentStore'] = "
-        theme_marker = "; window._initialStoreState['ThemeStore'] = "
-        text = response.text
-        if store_marker not in text or theme_marker not in text:
-            raise ValueError("Could not read match data from the supplied Challonge link.")
-        try:
-            match_info = json.loads(text.split(store_marker, 1)[1].split(theme_marker, 1)[0])
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"Could not parse Challonge match data: {exc}") from exc
-
-        matches_by_round = match_info.get("matches_by_round", {})
-        if not isinstance(matches_by_round, dict):
-            raise ValueError("The supplied Challonge page does not contain match data.")
+        matches_by_round = load_challonge_matches(link)["matches_by_round"]
 
         def round_sort_key(value):
             try:
@@ -268,19 +247,9 @@ class HostStatsService:
                     continue
                 first_id = str(first.get("id") or "")
                 second_id = str(second.get("id") or "")
-                scores = match.get("scores") or {}
-
-                def score_for(player_id):
-                    if not isinstance(scores, dict):
-                        return None
-                    for key in (player_id, str(player_id)):
-                        if key in scores:
-                            return self._challonge_score(scores[key])
-                    try:
-                        numeric_key = int(player_id)
-                    except (TypeError, ValueError):
-                        return None
-                    return self._challonge_score(scores.get(numeric_key))
+                scores = tuple(self._challonge_score(score) for score in match["scores"])
+                if scores == (0, 0) and match.get("state") not in {"complete", "completed"}:
+                    scores = (None, None)
 
                 match_id = str(match.get("id") or f"{round_key}:{index}:{first_id}:{second_id}")
                 records.append({
@@ -288,7 +257,7 @@ class HostStatsService:
                     "round": round_key,
                     "index": index,
                     "players": (first, second),
-                    "scores": (score_for(first_id), score_for(second_id)),
+                    "scores": scores,
                 })
         return records
 

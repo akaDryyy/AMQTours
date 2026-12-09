@@ -7,7 +7,7 @@ from collections import defaultdict
 
 import numpy as np
 import pandas as pd
-from bs4 import BeautifulSoup
+from Challonge import load_challonge_matches
 
 from TourClasses import *
 from TourFunctions import *
@@ -932,26 +932,6 @@ def read_masquerade_mapping_from_codes(codes_path):
     return mapping
 
 
-def extract_challonge_store_data(html):
-    soup = BeautifulSoup(html, "lxml")
-    for script in soup.find_all("script"):
-        content = script.string
-        if not content:
-            continue
-        match = re.search(
-            r"window\._initialStoreState\['TournamentStore'\]\s*=\s*({.*?});",
-            content,
-            re.DOTALL,
-        )
-        if match:
-            data_str = match.group(1)
-            data_str = data_str.replace("'", '"')
-            data_str = re.sub(r",\s*}", "}", data_str)
-            data_str = re.sub(r",\s*]", "]", data_str)
-            return json.loads(data_str)
-    raise RuntimeError("Could not read Challonge tournament data.")
-
-
 def parse_challonge_display_players(display_name):
     player_text = (display_name or "").split("|", 1)[0]
     pattern = r"([^\s\[(|]+)(?:\s*\[(.*?)\])?(?:\s*\((-?\d+(?:\.\d+)?)\))?"
@@ -1019,8 +999,7 @@ def prepare_masquerade_codes(original_codes_path, output_codes_path, playerDB, a
     challonge_link = read_challonge_link_from_codes(original_codes_path)
     if not challonge_link:
         raise RuntimeError("codes.txt must contain a Challonge link for Masquerade mode.")
-    html = download_challonge_page(challonge_link)
-    challonge_data = extract_challonge_store_data(html)
+    challonge_data = load_challonge_matches(challonge_link)
     codes_mapping = read_masquerade_mapping_from_codes(original_codes_path)
     if not codes_mapping:
         raise RuntimeError("codes.txt must contain masquerade mapping rows before the Challonge link.")
